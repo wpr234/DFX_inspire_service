@@ -9,6 +9,8 @@
 
 #include <eigen3/Eigen/Dense>
 
+#include "serial/SerialResult.h"
+
 namespace g1
 {
 
@@ -71,47 +73,62 @@ public:
   using SharedPtr = std::shared_ptr<IHandDevice>;
 
   virtual ~IHandDevice() = default;
-  virtual bool SetPosition(const HandPositionCommand& command) = 0;
-  virtual bool GetPosition(HandPosition& position) = 0;
+  virtual serial::Result StartupResult() const { return serial::Result::Success(); }
+  virtual serial::Result SetPosition(const HandPositionCommand& command) = 0;
+  virtual serial::Result GetPosition(HandPosition& position) = 0;
 };
 
 // A deterministic in-memory hand used by --dry-run and offline tests.
 class MockHandDevice final : public IHandDevice
 {
 public:
-  bool SetPosition(const HandPositionCommand& command) override
+  serial::Result SetPosition(const HandPositionCommand& command) override
   {
     ++set_position_count_;
     last_command_ = command;
-    position_ = command.normalized;
-    return set_position_succeeds_;
+    if(set_position_error_ == serial::Error::Success)
+    {
+      position_ = command.normalized;
+    }
+    return {set_position_error_, 0, 0};
   }
 
-  bool GetPosition(HandPosition& position) override
+  serial::Result GetPosition(HandPosition& position) override
   {
     ++get_position_count_;
-    if(!get_position_succeeds_)
+    if(get_position_error_ != serial::Error::Success)
     {
-      return false;
+      return {get_position_error_, 0, 0};
     }
     position = position_;
-    return true;
+    return serial::Result::Success();
   }
 
   std::size_t set_position_count() const { return set_position_count_; }
   std::size_t get_position_count() const { return get_position_count_; }
   const HandPositionCommand& last_command() const { return last_command_; }
 
-  void set_position_succeeds(bool value) { set_position_succeeds_ = value; }
-  void get_position_succeeds(bool value) { get_position_succeeds_ = value; }
+  void set_position_succeeds(bool value)
+  {
+    set_position_error_ = value ? serial::Error::Success : serial::Error::WriteError;
+  }
+  void get_position_succeeds(bool value)
+  {
+    get_position_error_ = value ? serial::Error::Success : serial::Error::ReadError;
+  }
+  void set_position_error(serial::Error error) { set_position_error_ = error; }
+  void get_position_error(serial::Error error) { get_position_error_ = error; }
+  void set_startup_error(serial::Error error) { startup_error_ = error; }
+  serial::Result StartupResult() const override { return {startup_error_, 0, 0}; }
 
 private:
   HandPosition position_{HandPosition::Zero()};
   HandPositionCommand last_command_{};
   std::size_t set_position_count_{0};
   std::size_t get_position_count_{0};
-  bool set_position_succeeds_{true};
-  bool get_position_succeeds_{true};
+  serial::Error set_position_error_{serial::Error::Success};
+  serial::Error get_position_error_{serial::Error::Success};
+  serial::Error startup_error_{serial::Error::Success};
 };
 
 } // namespace g1

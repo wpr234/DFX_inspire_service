@@ -29,6 +29,8 @@ public:
   {
     qstate_.fill(0.0);
     lost_.fill(0);
+    state_valid_.fill(false);
+    last_state_error_.fill(serial::Error::Success);
   }
 
   CommandResult ProcessCommand(const double* command, std::size_t size, bool timed_out)
@@ -67,11 +69,11 @@ public:
       return left_ ? CommandResult::NonFinite : CommandResult::DeviceError;
     }
 
-    if(right_ && !right_->SetPosition(right_command))
+    if(right_ && !right_->SetPosition(right_command).ok())
     {
       return CommandResult::DeviceError;
     }
-    if(!left_->SetPosition(left_command))
+    if(!left_->SetPosition(left_command).ok())
     {
       return CommandResult::DeviceError;
     }
@@ -83,34 +85,60 @@ public:
     HandPosition position{HandPosition::Zero()};
     if(right_)
     {
-      if(right_->GetPosition(position))
+      const serial::Result result = right_->GetPosition(position);
+      if(result.ok())
       {
         for(std::size_t i = 0; i < kJointsPerHand; ++i)
         {
           qstate_[kRightStartIndex + i] = position(static_cast<Eigen::Index>(i));
+          state_valid_[kRightStartIndex + i] = true;
+          last_state_error_[kRightStartIndex + i] = serial::Error::Success;
         }
       }
       else
       {
         IncrementLost(kRightStartIndex);
+        SetStateError(kRightStartIndex, result.error);
       }
     }
 
-    if(left_->GetPosition(position))
+    const serial::Result left_result = left_->GetPosition(position);
+    if(left_result.ok())
     {
       for(std::size_t i = 0; i < kJointsPerHand; ++i)
       {
         qstate_[kLeftStartIndex + i] = position(static_cast<Eigen::Index>(i));
+        state_valid_[kLeftStartIndex + i] = true;
+        last_state_error_[kLeftStartIndex + i] = serial::Error::Success;
       }
     }
     else
     {
       IncrementLost(kLeftStartIndex);
+      SetStateError(kLeftStartIndex, left_result.error);
     }
   }
 
   const std::array<double, kTotalJoints>& qstate() const { return qstate_; }
   const std::array<uint32_t, kTotalJoints>& lost() const { return lost_; }
+  const std::array<bool, kTotalJoints>& state_valid() const { return state_valid_; }
+  const std::array<serial::Error, kTotalJoints>& last_state_error() const
+  {
+    return last_state_error_;
+  }
+
+  bool HasPublishableState() const
+  {
+    const std::size_t first = right_ ? kRightStartIndex : kLeftStartIndex;
+    for(std::size_t i = first; i < kTotalJoints; ++i)
+    {
+      if(!state_valid_[i])
+      {
+        return false;
+      }
+    }
+    return true;
+  }
 
 private:
   void IncrementLost(std::size_t start)
@@ -121,10 +149,20 @@ private:
     }
   }
 
+  void SetStateError(std::size_t start, serial::Error error)
+  {
+    for(std::size_t i = 0; i < kJointsPerHand; ++i)
+    {
+      last_state_error_[start + i] = error;
+    }
+  }
+
   IHandDevice::SharedPtr right_;
   IHandDevice::SharedPtr left_;
   std::array<double, kTotalJoints> qstate_{};
   std::array<uint32_t, kTotalJoints> lost_{};
+  std::array<bool, kTotalJoints> state_valid_{};
+  std::array<serial::Error, kTotalJoints> last_state_error_{};
 };
 
 } // namespace g1

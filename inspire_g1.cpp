@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 
 class InspireRunner
 {
@@ -25,15 +26,21 @@ public:
     // dds
     handcmd = std::make_shared<unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>>(
         "rt/" + param::ns + "/cmd");
-    handcmd->msg_.cmds().resize(12);
     handstate = std::make_unique<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>>(
         "rt/" + param::ns + "/state");
+    handstate->lock();
     handstate->msg_.states().resize(12);
+    handstate->unlock();
 
     // Start running
     thread = std::make_shared<unitree::common::RecurrentThread>(
       10000, std::bind(&InspireRunner::run, this)
     );
+  }
+
+  ~InspireRunner()
+  {
+    thread.reset();
   }
 
   void run()
@@ -50,14 +57,18 @@ public:
       {
         command[i] = command_message.cmds()[i].q();
       }
-      control->ProcessCommand(command.data(), command_size, false);
+      RecordCommandResult(control->ProcessCommand(command.data(), command_size, false));
     }
     else
     {
-      control->ProcessCommand(nullptr, 0, true);
+      RecordCommandResult(control->ProcessCommand(nullptr, 0, true));
     }
 
     control->PollState();
+    if(!control->HasPublishableState())
+    {
+      return;
+    }
     if(handstate->trylock())
     {
       const auto& qstate = control->qstate();
@@ -71,13 +82,29 @@ public:
     }
   }
 
-  unitree::common::ThreadPtr thread;
-
   std::unique_ptr<g1::G1ControlCore> control;
 
   // dds
   std::unique_ptr<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>> handstate;
   std::shared_ptr<unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>> handcmd;
+
+  g1::CommandResult last_command_result{g1::CommandResult::TimedOut};
+  uint64_t command_error_count{0};
+
+  // Declared last so it is destroyed first, before every dependency above.
+  unitree::common::ThreadPtr thread;
+
+private:
+  void RecordCommandResult(g1::CommandResult result)
+  {
+    last_command_result = result;
+    if(result == g1::CommandResult::TooShort ||
+       result == g1::CommandResult::NonFinite ||
+       result == g1::CommandResult::DeviceError)
+    {
+      ++command_error_count;
+    }
+  }
 };
 
 int main(int argc, char ** argv)

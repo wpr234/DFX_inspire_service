@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "DeviceSetup.h"
 #include "inspire.h"
@@ -14,22 +15,32 @@ class SerialHandDevice final : public IHandDevice
 {
 public:
   SerialHandDevice(const std::string& port, uint8_t id = 1)
-  : serial_(std::make_shared<SerialPort>(port, B115200)),
-    hand_(std::make_shared<inspire::InspireHand>(serial_, id))
+  : SerialHandDevice(std::make_shared<SerialPort>(port, B115200), id)
   {}
 
-  bool SetPosition(const HandPositionCommand& command) override
+  SerialHandDevice(serial::ISerialTransport::SharedPtr transport, uint8_t id = 1)
+  : transport_(std::move(transport)),
+    hand_(std::make_shared<inspire::InspireHand>(transport_, id))
+  {}
+
+  serial::Result SetPosition(const HandPositionCommand& command) override
   {
-    return hand_->SetPositionRaw(command.raw) == 0;
+    return hand_->SetPositionRaw(command.raw);
   }
 
-  bool GetPosition(HandPosition& position) override
+  serial::Result StartupResult() const override
   {
-    return hand_->GetPosition(position) == 0;
+    return transport_ ? transport_->StartupResult()
+                      : serial::Result{serial::Error::InvalidArgument, 0, 0};
+  }
+
+  serial::Result GetPosition(HandPosition& position) override
+  {
+    return hand_->GetPositionResult(position);
   }
 
 private:
-  SerialPort::SharedPtr serial_;
+  serial::ISerialTransport::SharedPtr transport_;
   std::shared_ptr<inspire::InspireHand> hand_;
 };
 

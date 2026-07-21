@@ -46,7 +46,12 @@ public:
     }
     // Even this fake serial branch returns an in-memory mock. Tests never
     // include or construct SerialHandDevice/SerialPort.
-    return std::make_shared<g1::MockHandDevice>();
+    auto device = std::make_shared<g1::MockHandDevice>();
+    if(serial_startup_error != serial::Error::Success)
+    {
+      device->set_startup_error(serial_startup_error);
+    }
+    return device;
   }
 
   g1::IHandDevice::SharedPtr CreateMock(g1::HandSide side) override
@@ -67,6 +72,7 @@ public:
   std::size_t mock_create_count{0};
   std::size_t right_create_count{0};
   std::size_t left_create_count{0};
+  serial::Error serial_startup_error{serial::Error::Success};
 };
 
 void ExpectConversion(const std::array<double, 6>& input,
@@ -213,6 +219,44 @@ void TestShortCommandRejectsWithoutDeviceWrite()
   CHECK_TRUE(left->set_position_count() == 0);
 }
 
+void TestProcessCommandDeviceErrorIsNotSuccess()
+{
+  auto right = std::make_shared<g1::MockHandDevice>();
+  auto left = std::make_shared<g1::MockHandDevice>();
+  right->set_position_error(serial::Error::WriteError);
+  g1::G1ControlCore core(right, left);
+  std::array<double, 12> command{};
+  command.fill(0.5);
+
+  CHECK_TRUE(core.ProcessCommand(command.data(), command.size(), false) ==
+             g1::CommandResult::DeviceError);
+  CHECK_TRUE(right->set_position_count() == 1);
+  CHECK_TRUE(left->set_position_count() == 0);
+}
+
+void TestStartupFailurePreventsDeviceSetup()
+{
+  g1::Configuration config;
+  config.left_only = true;
+  config.dry_run = false;
+  CountingFakeFactory factory;
+  factory.serial_startup_error = serial::Error::OpenError;
+
+  bool rejected = false;
+  try
+  {
+    static_cast<void>(g1::CreateDevices(config, factory));
+  }
+  catch(const g1::DeviceStartupError& error)
+  {
+    rejected = true;
+    CHECK_TRUE(error.result().error == serial::Error::OpenError);
+  }
+  CHECK_TRUE(rejected);
+  CHECK_TRUE(factory.right_create_count == 0);
+  CHECK_TRUE(factory.left_create_count == 1);
+}
+
 void TestTimeoutDoesNotSendImplicitPosition()
 {
   auto right = std::make_shared<g1::MockHandDevice>();
@@ -259,6 +303,8 @@ int main()
   TestNaNAndInfinityRejectWithoutDeviceWrite();
   TestLeftOnlyAlsoRejectsNonFiniteDDSCommand();
   TestShortCommandRejectsWithoutDeviceWrite();
+  TestProcessCommandDeviceErrorIsNotSuccess();
+  TestStartupFailurePreventsDeviceSetup();
   TestTimeoutDoesNotSendImplicitPosition();
   TestStateStartsInitialized();
 

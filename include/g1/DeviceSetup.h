@@ -1,6 +1,7 @@
 #ifndef G1_DEVICE_SETUP_H
 #define G1_DEVICE_SETUP_H
 
+#include <stdexcept>
 #include <string>
 
 #include "Configuration.h"
@@ -23,6 +24,32 @@ struct Devices
   IHandDevice::SharedPtr left;
 };
 
+class DeviceStartupError final : public std::runtime_error
+{
+public:
+  explicit DeviceStartupError(serial::Result result)
+  : std::runtime_error("G1 hand device failed to start"), result_(result)
+  {}
+
+  const serial::Result& result() const { return result_; }
+
+private:
+  serial::Result result_;
+};
+
+inline void RequireReady(const IHandDevice::SharedPtr& device)
+{
+  if(!device)
+  {
+    throw DeviceStartupError({serial::Error::InvalidArgument, 0, 0});
+  }
+  const serial::Result result = device->StartupResult();
+  if(!result.ok())
+  {
+    throw DeviceStartupError(result);
+  }
+}
+
 inline Devices CreateDevices(const Configuration& config, IHandDeviceFactory& factory)
 {
   Devices devices;
@@ -34,11 +61,13 @@ inline Devices CreateDevices(const Configuration& config, IHandDeviceFactory& fa
     devices.right = config.dry_run
       ? factory.CreateMock(HandSide::Right)
       : factory.CreateSerial(HandSide::Right, config.right_port);
+    RequireReady(devices.right);
   }
 
   devices.left = config.dry_run
     ? factory.CreateMock(HandSide::Left)
     : factory.CreateSerial(HandSide::Left, config.left_port);
+  RequireReady(devices.left);
 
   return devices;
 }

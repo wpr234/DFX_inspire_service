@@ -3,18 +3,18 @@
 
 #include <termios.h>
 #include <sys/select.h>
+#include <cerrno>
+#include <chrono>
 #include <string>
 #include <string.h>
 #include <fcntl.h>
-#include <sys/ioctl.h>
-#include <linux/serial.h>
 #include <unistd.h>
 #include <iostream>
 #include <memory>
-#include <chrono>
-#include <queue>
 
-class SerialPort
+#include "serial/ISerialTransport.h"
+
+class SerialPort final : public serial::ISerialTransport
 {
 public:
   using SharedPtr = std::shared_ptr<SerialPort>;
@@ -27,66 +27,138 @@ public:
 
   ~SerialPort()
   {
-    close(fd_);
-  }
-
-  ssize_t send(const uint8_t* data, size_t len)
-  {
-    ssize_t ret = ::write(fd_, data, len);
-    return ret;
-  }
-
-  ssize_t recv(uint8_t* data, size_t len)
-  {
-    FD_ZERO(&rSet_);
-    FD_SET(fd_, &rSet_);
-    ssize_t recv_len = 0;
-
-    switch (select(fd_ + 1, &rSet_, NULL, NULL, &timeout_))
+    if(fd_ >= 0)
     {
-    case -1: // error
-      // std::cout << "communication error" << std::endl;
-      break;
-    case 0: // timeout
-      // std::cout << "timeout" << std::endl;
-      break;
-    default:
-      recv_len = ::read(fd_, data, len);
-      break;
+      ::close(fd_);
+    }
+  }
+
+  serial::Result WriteSome(const uint8_t* data, std::size_t len) override
+  {
+    if(fd_ < 0)
+    {
+      return open_result_;
+    }
+    const ssize_t result = ::write(fd_, data, len);
+    if(result > 0)
+    {
+      return serial::Result::Success(static_cast<std::size_t>(result));
+    }
+    if(result == 0)
+    {
+      return {serial::Error::ShortWrite, 0, 0};
+    }
+    if(errno == EINTR)
+    {
+      return {serial::Error::Interrupted, 0, EINTR};
+    }
+    return {serial::Error::WriteError, 0, errno};
+  }
+
+  serial::Result WaitReadable(Deadline deadline) override
+  {
+    if(fd_ < 0)
+    {
+      return open_result_;
+    }
+    if(fd_ >= FD_SETSIZE)
+    {
+      return {serial::Error::FileDescriptorOutOfRange, 0, 0};
     }
 
-    return recv_len;
+    const auto now = Clock::now();
+    if(now >= deadline)
+    {
+      return {serial::Error::Timeout, 0, 0};
+    }
+
+    auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+    if(remaining.count() <= 0)
+    {
+      return {serial::Error::Timeout, 0, 0};
+    }
+
+    // select() may modify both fd_set and timeval. Recreate them for every
+    // wait, including retries after EINTR.
+    fd_set read_set;
+    FD_ZERO(&read_set);
+    FD_SET(fd_, &read_set);
+    timeval timeout;
+    timeout.tv_sec = static_cast<time_t>(remaining.count() / 1000000);
+    timeout.tv_usec = static_cast<suseconds_t>(remaining.count() % 1000000);
+
+    const int result = ::select(fd_ + 1, &read_set, nullptr, nullptr, &timeout);
+    if(result > 0)
+    {
+      return serial::Result::Success();
+    }
+    if(result == 0)
+    {
+      return {serial::Error::Timeout, 0, 0};
+    }
+    if(errno == EINTR)
+    {
+      return {serial::Error::Interrupted, 0, EINTR};
+    }
+    return {serial::Error::WaitError, 0, errno};
   }
 
-  void set_timeout(int timeout_ms)
+  serial::Result ReadSome(uint8_t* data, std::size_t len) override
   {
-    timeout_.tv_sec = timeout_ms / 1000;
-    timeout_.tv_usec = (timeout_ms % 1000) * 1000;
+    if(fd_ < 0)
+    {
+      return open_result_;
+    }
+    const ssize_t result = ::read(fd_, data, len);
+    if(result > 0)
+    {
+      return serial::Result::Success(static_cast<std::size_t>(result));
+    }
+    if(result == 0)
+    {
+      return {serial::Error::EndOfFile, 0, 0};
+    }
+    if(errno == EINTR)
+    {
+      return {serial::Error::Interrupted, 0, EINTR};
+    }
+    return {serial::Error::ReadError, 0, errno};
   }
+
+  const serial::Result& open_result() const { return open_result_; }
+  serial::Result StartupResult() const override { return open_result_; }
+
+  void set_timeout(int timeout_ms) { timeout_ms_ = timeout_ms; }
 
 private:
-  void Init(std::string port, speed_t baudrate)
+  void Init(const std::string& port, speed_t baudrate)
   {
-    int ret;
     // Open serial port
-    fd_ = open(port.c_str(), O_RDWR | O_NOCTTY);
+    fd_ = ::open(port.c_str(), O_RDWR | O_NOCTTY);
     if (fd_ < 0)
     {
-      printf("Open serial port %s failed\n", port.c_str());
-      exit(-1);
+      open_result_ = {serial::Error::OpenError, 0, errno};
+      return;
     }
 
     // Set attributes
     struct termios option;
     memset(&option, 0, sizeof(option));
-    ret = tcgetattr(fd_, &option);
+    if(tcgetattr(fd_, &option) != 0)
+    {
+      FailInitialization();
+      return;
+    }
 
     option.c_oflag = 0;
     option.c_lflag = 0;
     option.c_iflag = 0;
 
-    cfsetispeed(&option, baudrate);
-    cfsetospeed(&option, baudrate);
+    if(cfsetispeed(&option, baudrate) != 0 || cfsetospeed(&option, baudrate) != 0)
+    {
+      FailInitialization();
+      return;
+    }
 
     option.c_cflag &= ~CSIZE;
     option.c_cflag |= CS8; // 8
@@ -98,16 +170,25 @@ private:
     option.c_cc[VMIN] = 0;
     option.c_lflag |= CBAUDEX;
 
-    ret = tcflush(fd_, TCIFLUSH);
-    ret = tcsetattr(fd_, TCSANOW, &option);
+    if(tcflush(fd_, TCIFLUSH) != 0 || tcsetattr(fd_, TCSANOW, &option) != 0)
+    {
+      FailInitialization();
+      return;
+    }
+    open_result_ = serial::Result::Success();
   }
 
-  int fd_;
-	fd_set rSet_;
-  timeval timeout_;
+  void FailInitialization()
+  {
+    const int saved_errno = errno;
+    ::close(fd_);
+    fd_ = -1;
+    open_result_ = {serial::Error::OpenError, 0, saved_errno};
+  }
 
-  std::queue<uint8_t> recv_queue;
-  std::array<uint8_t, 1024> recv_buf;
+  int fd_{-1};
+  int timeout_ms_{2};
+  serial::Result open_result_{serial::Error::OpenError, 0, 0};
 };
 
 #endif // SERIAL_PORT_H
